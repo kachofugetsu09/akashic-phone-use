@@ -26,7 +26,7 @@ from plugins.tools.contract import CallSource, Result
 from plugins.turn_projection.contract import TurnProjection
 
 from .bridge import PhoneBridge, PhoneNodeError
-from .contract import PhoneActionKind, PhoneApp, PhoneScreenSnapshot
+from .contract import PhoneActionKind, PhoneApp, PhoneDisplayTarget, PhoneScreenSnapshot
 from .events import (
     AdapterKind,
     PhoneEventStore,
@@ -41,6 +41,19 @@ class PhoneDevicesInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
+_OBSERVE_DISPLAY_DOC = (
+    '目标屏幕："auto"（默认：手机已开启后台虚拟屏时走后台，未开启虚拟屏时自动走前台）、'
+    '"background"（强制后台虚拟屏，不可用时报错不降级）、'
+    '"foreground"（显式观察亮屏主屏，熄屏时报错不主动亮屏；亮屏锁屏时可观察并标注锁屏状态）。'
+)
+
+_ACTION_DISPLAY_DOC = (
+    '目标屏幕："auto"（默认：手机已开启后台虚拟屏时走后台，未开启虚拟屏时自动走前台）、'
+    '"background"（强制后台虚拟屏，不可用时报错不降级）、'
+    '"foreground"（显式操控亮屏主屏，熄屏或锁屏时均报错，不主动亮屏或解锁）。'
+)
+
+
 class PhoneObserveInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     device_id: str | None = Field(
@@ -49,6 +62,7 @@ class PhoneObserveInput(BaseModel):
         max_length=128,
         description="目标手机设备 ID；仅一台手机在线时可省略。",
     )
+    display: PhoneDisplayTarget = Field(default="auto", description=_OBSERVE_DISPLAY_DOC)
     include_screenshot: bool = Field(
         default=False,
         description="强制附上截图。默认不需要：界面读不到控件文字时会自动附图，只有要看颜色、图片、布局等视觉细节时才设 true。",
@@ -57,10 +71,10 @@ class PhoneObserveInput(BaseModel):
 
 
 _ACTION_DOC = (
-    "动作类型：launch_app（在后台虚拟屏启动应用）、tap（按 target 点击，界面读不到控件时才用 x/y）、"
+    "动作类型：launch_app（在目标屏启动应用）、tap（按 target 点击，界面读不到控件时才用 x/y）、"
     "type_text（设置输入框全文，覆盖原有内容，无需先清空；需检查返回结果与字段内容）、"
-    "clear_text、scroll（up/down/left/right）、swipe、press_key、back、"
-    "open_link、share_text、wait、hand_to_user（按用户要求将应用移交手机主屏幕）、"
+    "clear_text、scroll（up/down/left/right）、swipe、press_key（前台额外支持 HOME/RECENTS/NOTIFICATIONS/QUICK_SETTINGS）、back、"
+    "open_link、share_text、wait、hand_to_user（将后台虚拟屏应用移交手机主屏幕）、"
     "resume_from_user（用户完成主屏幕操作后收回后台虚拟屏继续）。"
 )
 
@@ -121,6 +135,7 @@ class PhoneActionInput(_StepFields):
         ),
     )
     device_id: str | None = Field(default=None, min_length=1, max_length=128)
+    display: PhoneDisplayTarget = Field(default="auto", description=_ACTION_DISPLAY_DOC)
     snapshot_ref: str | None = Field(default=None, min_length=1, max_length=128, description="已不需要，可省略。")
     reason: str | None = Field(default=None, min_length=1, max_length=500)
     include_screenshot: bool = Field(
@@ -326,10 +341,29 @@ class PhoneDevicesTool:
                 else f"own_focus={dev.own_focus}, steal_top_focus_disabled={dev.steal_top_focus_disabled}"
             )
             pkgs = ", ".join(dev.active_packages) if dev.active_packages else "none"
+            fg_info = ""
+            if dev.supports_foreground:
+                if dev.main_screen_interactive is False:
+                    screen_state = "off"
+                elif dev.main_screen_locked is True:
+                    screen_state = "on/locked"
+                elif dev.main_screen_interactive is True and dev.main_screen_locked is False:
+                    screen_state = "on/unlocked"
+                elif dev.main_screen_interactive is True:
+                    screen_state = "on"
+                else:
+                    screen_state = "unknown"
+                if dev.main_foreground_package:
+                    screen_state += f" ({dev.main_foreground_package})"
+                fg_info = (
+                    f" | default_target={dev.default_display_target}"
+                    f" | foreground_allowed={str(dev.foreground_allowed).lower()}"
+                    f" | main_screen={screen_state}"
+                )
             line = (
                 f"- device_id={dev.device_id!r} ({dev.device_name}, {dev.model}, Android SDK {dev.sdk_int}, "
                 f"Shell {dev.shell_version}) | mode={dev.display_mode} | virtual_display={vd} ({focus_info}) | "
-                f"pip={dev.pip_state} | active_packages=[{pkgs}]"
+                f"pip={dev.pip_state} | active_packages=[{pkgs}]{fg_info}"
             )
             if dev.takeover_reason:
                 line += f" | TAKEOVER_PENDING={dev.takeover_reason!r}"

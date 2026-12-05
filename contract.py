@@ -7,6 +7,9 @@ from typing import Literal, Protocol
 from agent.plugin_composition.model import ServiceKey
 
 PhoneDisplayMode = Literal["virtual_display", "accessibility_only", "pairing_required"]
+PhoneDisplayTarget = Literal["auto", "background", "foreground"]
+PhoneResolvedDisplayTarget = Literal["background", "foreground"]
+PhoneDefaultDisplayTarget = Literal["background", "foreground", "none"]
 PhonePipState = Literal["hidden", "running", "needs_you", "done"]
 PhoneActionKind = Literal[
     "launch_app",
@@ -64,7 +67,7 @@ class PhoneUiNode:
 
 @dataclass(frozen=True, slots=True)
 class PhoneScreenSnapshot:
-    """一次端侧观察返回的虚拟屏状态、UI 树与可选 PNG 帧。"""
+    """一次端侧观察返回的屏幕状态（后台虚拟屏或前台主屏）、UI 树与可选 PNG 帧。"""
 
     device_id: str
     snapshot_ref: str
@@ -83,6 +86,8 @@ class PhoneScreenSnapshot:
     truncated: bool = False
     has_webview: bool = False
     screenshot_reason: str | None = None
+    display_target: PhoneResolvedDisplayTarget = "background"
+    screen_locked: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +106,12 @@ class PhoneDeviceDescriptor:
     pip_state: PhonePipState
     active_packages: tuple[str, ...]
     takeover_reason: str | None = None
+    supports_foreground: bool = False
+    foreground_allowed: bool = False
+    default_display_target: PhoneDefaultDisplayTarget = "background"
+    main_screen_interactive: bool | None = None
+    main_screen_locked: bool | None = None
+    main_foreground_package: str = ""
 
 
 class PhoneBridgePort(Protocol):
@@ -115,9 +126,12 @@ __all__ = [
     "PHONE_BRIDGE",
     "PhoneActionKind",
     "PhoneBridgePort",
+    "PhoneDefaultDisplayTarget",
     "PhoneDeviceDescriptor",
     "PhoneDisplayMode",
+    "PhoneDisplayTarget",
     "PhonePipState",
+    "PhoneResolvedDisplayTarget",
     "PhoneScreenSnapshot",
     "PhoneUiNode",
 ]

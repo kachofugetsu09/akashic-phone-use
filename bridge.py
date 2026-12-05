@@ -11,9 +11,12 @@ from uuid import uuid4
 
 from .contract import (
     PhoneApp,
+    PhoneDefaultDisplayTarget,
     PhoneDeviceDescriptor,
     PhoneDisplayMode,
+    PhoneDisplayTarget,
     PhonePipState,
+    PhoneResolvedDisplayTarget,
     PhoneScreenSnapshot,
 )
 from .safety import parse_ui_nodes
@@ -54,6 +57,12 @@ class _NodeSession:
     supports_tree_v2: bool = False
     supports_apps: bool = False
     supports_events: bool = False
+    supports_foreground: bool = False
+    foreground_allowed: bool = False
+    default_display_target: PhoneDefaultDisplayTarget = "background"
+    main_screen_interactive: bool | None = None
+    main_screen_locked: bool | None = None
+    main_foreground_package: str = ""
     apps: tuple[PhoneApp, ...] | None = None
     connected_at: float = 0.0
     pending: dict[str, asyncio.Future[dict[str, object]]] = field(default_factory=dict)
@@ -74,6 +83,12 @@ class _NodeSession:
             pip_state=self.pip_state,
             active_packages=self.active_packages,
             takeover_reason=self.takeover_reason,
+            supports_foreground=self.supports_foreground,
+            foreground_allowed=self.foreground_allowed,
+            default_display_target=self.default_display_target,
+            main_screen_interactive=self.main_screen_interactive,
+            main_screen_locked=self.main_screen_locked,
+            main_foreground_package=self.main_foreground_package,
         )
 
 
@@ -81,6 +96,18 @@ def _valid_display_mode(value: object) -> PhoneDisplayMode:
     if value in ("virtual_display", "accessibility_only", "pairing_required"):
         return cast(PhoneDisplayMode, value)
     return "virtual_display"
+
+
+def _valid_default_display_target(value: object, *, fallback: PhoneDefaultDisplayTarget = "background") -> PhoneDefaultDisplayTarget:
+    if value in ("background", "foreground", "none"):
+        return cast(PhoneDefaultDisplayTarget, value)
+    return fallback
+
+
+def _valid_resolved_display_target(value: object, *, display_id: int) -> PhoneResolvedDisplayTarget:
+    if value in ("background", "foreground"):
+        return cast(PhoneResolvedDisplayTarget, value)
+    return "foreground" if display_id == 0 else "background"
 
 
 def _valid_pip_state(value: object) -> PhonePipState:
@@ -155,7 +182,17 @@ class PhoneBridge:
             else ()
         )
         raw_vd = hello.get("virtual_display_id")
-        vd_id = int(raw_vd) if isinstance(raw_vd, int) and not isinstance(raw_vd, bool) and raw_vd >= 0 else None
+        vd_id = int(raw_vd) if isinstance(raw_vd, int) and not isinstance(raw_vd, bool) and raw_vd > 0 else None
+        display_mode = _valid_display_mode(hello.get("display_mode"))
+        supports_foreground = hello.get("supports_foreground") is True
+        fg_allowed = bool(hello.get("foreground_allowed", False)) if supports_foreground else False
+        default_fallback: PhoneDefaultDisplayTarget = (
+            "background"
+            if display_mode == "virtual_display"
+            else ("foreground" if supports_foreground and fg_allowed and display_mode == "accessibility_only" else "none")
+        )
+        raw_interactive = hello.get("main_screen_interactive")
+        raw_locked = hello.get("main_screen_locked")
         session = _NodeSession(
             device_id=device_id,
             connection_id=f"conn-{uuid4().hex}",
@@ -163,7 +200,7 @@ class PhoneBridge:
             model=str(hello.get("model") or "Android"),
             sdk_int=int(hello.get("sdk_int") if isinstance(hello.get("sdk_int"), int) else 34),
             shell_version=str(hello.get("shell_version") or "0.2.1"),
-            display_mode=_valid_display_mode(hello.get("display_mode")),
+            display_mode=display_mode,
             virtual_display_id=vd_id,
             own_focus=bool(hello.get("own_focus", True)),
             steal_top_focus_disabled=bool(hello.get("steal_top_focus_disabled", True)),
@@ -176,6 +213,12 @@ class PhoneBridge:
             supports_tree_v2=hello.get("supports_tree_v2") is True,
             supports_apps=hello.get("supports_apps") is True,
             supports_events=hello.get("supports_events") is True,
+            supports_foreground=supports_foreground,
+            foreground_allowed=fg_allowed,
+            default_display_target=_valid_default_display_target(hello.get("default_display_target"), fallback=default_fallback),
+            main_screen_interactive=raw_interactive if isinstance(raw_interactive, bool) else None,
+            main_screen_locked=raw_locked if isinstance(raw_locked, bool) else None,
+            main_foreground_package=str(hello.get("main_foreground_package") or ""),
             connected_at=asyncio.get_running_loop().time(),
         )
         self._sessions[device_id] = session
@@ -235,9 +278,10 @@ class PhoneBridge:
             session.display_mode = _valid_display_mode(data.get("display_mode"))
         if "virtual_display_id" in data:
             raw_vd = data.get("virtual_display_id")
-            session.virtual_display_id = (
-                int(raw_vd) if isinstance(raw_vd, int) and not isinstance(raw_vd, bool) and raw_vd >= 0 else None
-            )
+            if raw_vd is None:
+                session.virtual_display_id = None
+            elif isinstance(raw_vd, int) and not isinstance(raw_vd, bool) and raw_vd > 0:
+                session.virtual_display_id = raw_vd
         if "own_focus" in data:
             session.own_focus = bool(data.get("own_focus"))
         if "steal_top_focus_disabled" in data:
@@ -251,6 +295,18 @@ class PhoneBridge:
         if "takeover_reason" in data:
             reason = data.get("takeover_reason")
             session.takeover_reason = str(reason) if isinstance(reason, str) and reason else None
+        if "foreground_allowed" in data:
+            session.foreground_allowed = bool(data.get("foreground_allowed"))
+        if "default_display_target" in data:
+            session.default_display_target = _valid_default_display_target(
+                data.get("default_display_target"), fallback=session.default_display_target
+            )
+        if "main_screen_interactive" in data and isinstance(data.get("main_screen_interactive"), bool):
+            session.main_screen_interactive = cast(bool, data["main_screen_interactive"])
+        if "main_screen_locked" in data and isinstance(data.get("main_screen_locked"), bool):
+            session.main_screen_locked = cast(bool, data["main_screen_locked"])
+        if "main_foreground_package" in data and isinstance(data.get("main_foreground_package"), str):
+            session.main_foreground_package = cast(str, data["main_foreground_package"])
 
     async def unregister_node(self, session: _NodeSession, reason: str = "端侧连接已断开") -> None:
         await self._evict_session(session, reason)
@@ -303,6 +359,7 @@ class PhoneBridge:
         *,
         timeout_ms: int = 30_000,
         before_send: Callable[[], Awaitable[None]] | None = None,
+        prepare_payload: Callable[[_NodeSession], Mapping[str, object]] | None = None,
     ) -> dict[str, object]:
         """排队等待受调用期限约束，过期请求不再发往端侧。"""
         target_id = self.resolve_device_id(device_id)
@@ -329,9 +386,12 @@ class PhoneBridge:
                     raise PhoneNodeError(not_sent) from exc
                 if loop.time() >= deadline:
                     raise PhoneNodeError(not_sent)
-            # 2. 发送后的断连或超时由 _send_request 报告结果不确定。
+            # 2. 在锁内针对当前真实连接统一完成能力、目标与接管检查。
+            session = self._live_session(target_id)
+            wire_payload = prepare_payload(session) if prepare_payload is not None else payload
+            # 3. 发送后的断连或超时由 _send_request 报告结果不确定。
             # ACK 或结果丢失不能证明端侧未执行；每次调用只发送一次。
-            response = await self._send_request(self._live_session(target_id), op, payload, deadline, timeout_ms)
+            response = await self._send_request(session, op, wire_payload, deadline, timeout_ms)
         finally:
             lock.release()
         if not response.get("ok", False):
@@ -401,22 +461,68 @@ class PhoneBridge:
         )
         return response
 
+    def _resolve_wire_display(
+        self, session: _NodeSession, display: str, *, for_action: str | None = None
+    ) -> PhoneResolvedDisplayTarget | None:
+        if display == "foreground":
+            if not session.supports_foreground:
+                raise PhoneNodeError(
+                    f"设备 {session.device_id} 的 Akashic Shell {session.shell_version} 不支持前台主屏操控，请升级 Shell 至 0.8.0 或更新版本"
+                )
+            return "foreground"
+        if display == "background":
+            effective: PhoneResolvedDisplayTarget = "background"
+        else:
+            # auto：旧 Shell 不支持前台，沿用旧协议（省略 display）；新 Shell 按当前在线状态锁定明确目标。
+            if not session.supports_foreground:
+                effective = "background"
+            elif session.display_mode == "virtual_display" or session.default_display_target == "background":
+                effective = "background"
+            else:
+                effective = "foreground"
+        if (
+            for_action is not None
+            and effective == "background"
+            and session.takeover_reason
+            and for_action not in ("resume_from_user", "hand_to_user")
+        ):
+            raise PhoneNodeError(
+                f"设备 {session.device_id} 当前正在等待用户主屏接管 ({session.takeover_reason})；"
+                "可先调用 phone_observe 查看状态，用户完成后调用 resume_from_user，或显式传 display=\"foreground\" 操控前台。"
+            )
+        if not session.supports_foreground:
+            return None
+        return effective
+
     async def observe(
         self,
         device_id: str | None,
         *,
+        display: PhoneDisplayTarget = "auto",
         include_screenshot: bool = False,
         auto_screenshot: bool = False,
         timeout_ms: int = 20_000,
         before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> PhoneScreenSnapshot:
         target_id = self.resolve_device_id(device_id)
+
+        def _prepare(session: _NodeSession) -> Mapping[str, object]:
+            resolved = self._resolve_wire_display(session, display)
+            payload: dict[str, object] = {
+                "include_screenshot": include_screenshot,
+                "auto_screenshot": auto_screenshot,
+            }
+            if resolved is not None:
+                payload["display"] = resolved
+            return payload
+
         raw = await self.rpc(
             target_id,
             "observe",
-            {"include_screenshot": include_screenshot, "auto_screenshot": auto_screenshot},
+            {},
             timeout_ms=timeout_ms,
             before_send=before_send,
+            prepare_payload=_prepare,
         )
         return self._decode_snapshot(target_id, raw)
 
@@ -429,17 +535,26 @@ class PhoneBridge:
         before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[str, PhoneScreenSnapshot | None]:
         target_id = self.resolve_device_id(device_id)
-        session = self._sessions.get(target_id)
-        if session is None or session.closed:
-            raise PhoneNodeError(f"设备 {target_id!r} 不在线")
         action = str(payload.get("action") or "")
-        # 只尊重明确的接管状态，不根据页面内容推断用户意图。
-        if session.takeover_reason and action not in ("resume_from_user", "hand_to_user"):
-            raise PhoneNodeError(
-                f"设备 {target_id} 当前正在等待用户主屏接管 ({session.takeover_reason})；"
-                "可先调用 phone_observe 查看状态；用户完成后调用 resume_from_user。"
-            )
-        raw = await self.rpc(target_id, "action", payload, timeout_ms=timeout_ms, before_send=before_send)
+        requested_display = str(payload.get("display") or "auto")
+
+        def _prepare(session: _NodeSession) -> Mapping[str, object]:
+            resolved = self._resolve_wire_display(session, requested_display, for_action=action)
+            wire = dict(payload)
+            if resolved is None:
+                wire.pop("display", None)
+            else:
+                wire["display"] = resolved
+            return wire
+
+        raw = await self.rpc(
+            target_id,
+            "action",
+            payload,
+            timeout_ms=timeout_ms,
+            before_send=before_send,
+            prepare_payload=_prepare,
+        )
         summary = str(raw.get("message") or f"已执行 {action}")
         raw_screen = raw.get("screen")
         snapshot = (
@@ -524,6 +639,10 @@ class PhoneBridge:
         session = self._sessions.get(self.resolve_device_id(device_id))
         return session is not None and session.supports_apps
 
+    def supports_foreground(self, device_id: str | None) -> bool:
+        session = self._sessions.get(self.resolve_device_id(device_id))
+        return session is not None and session.supports_foreground
+
     async def push_rules(self, rules_payload: Mapping[str, object]) -> int:
         """向所有支持事件订阅的在线端侧设备实时下发最新规则表。"""
         delivered = 0
@@ -567,20 +686,29 @@ class PhoneBridge:
         nodes = parse_ui_nodes(raw.get("nodes"))
         package_name = str(raw.get("package_name") or "")
         activity_name = str(raw.get("activity_name") or "")
+        resolved_display_id = int(
+            raw.get("display_id")
+            if isinstance(raw.get("display_id"), int) and not isinstance(raw.get("display_id"), bool)
+            else (session.virtual_display_id or 2)
+            if session
+            else 2
+        )
+        display_target = _valid_resolved_display_target(raw.get("display_target"), display_id=resolved_display_id)
         # 缺少字段不表示用户已结束接管；清除状态必须由端侧明确上报。
+        # 前台主屏快照不覆盖后台虚拟屏的 takeover_reason / pip_state / virtual_display_id。
         takeover = session.takeover_reason if session is not None else None
-        if "takeover_reason" in raw:
+        if display_target == "background" and "takeover_reason" in raw:
             reason = raw["takeover_reason"]
             takeover = reason if isinstance(reason, str) and reason else None
         secure_window = bool(raw.get("secure_window", False))
         pip_state = _valid_pip_state(raw.get("pip_state", "needs_you" if takeover else "running"))
-        if takeover:
+        if display_target == "background" and takeover:
             pip_state = "needs_you"
-        if session is not None and not session.closed:
+        if session is not None and not session.closed and display_target == "background":
             session.takeover_reason = takeover
             session.pip_state = pip_state
             raw_disp = raw.get("display_id")
-            if isinstance(raw_disp, int) and not isinstance(raw_disp, bool) and raw_disp >= 0:
+            if isinstance(raw_disp, int) and not isinstance(raw_disp, bool) and raw_disp > 0:
                 session.virtual_display_id = raw_disp
         png_bytes: bytes | None = None
         raw_image = raw.get("screenshot_b64")
@@ -589,13 +717,7 @@ class PhoneBridge:
         return PhoneScreenSnapshot(
             device_id=device_id,
             snapshot_ref=snapshot_ref,
-            display_id=int(
-                raw.get("display_id")
-                if isinstance(raw.get("display_id"), int)
-                else (session.virtual_display_id or 2)
-                if session
-                else 2
-            ),
+            display_id=resolved_display_id,
             width=int(raw.get("width") if isinstance(raw.get("width"), int) else 1080),
             height=int(raw.get("height") if isinstance(raw.get("height"), int) else 2400),
             rotation=int(raw.get("rotation") if isinstance(raw.get("rotation"), int) else 0),
@@ -610,6 +732,8 @@ class PhoneBridge:
             truncated=bool(raw.get("truncated", False)),
             has_webview=bool(raw.get("has_webview", False)),
             screenshot_reason=reason_text if isinstance(reason_text := raw.get("screenshot_reason"), str) and png_bytes else None,
+            display_target=display_target,
+            screen_locked=bool(raw.get("screen_locked", False)),
         )
 
 

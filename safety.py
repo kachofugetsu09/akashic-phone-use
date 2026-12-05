@@ -74,8 +74,13 @@ def format_screen_snapshot(snapshot: PhoneScreenSnapshot, app_label: str | None 
     """渲染对标 ego-lite 的紧凑快照：按层级缩进、一行一个元素、带跨快照稳定的 @编号，不带坐标。"""
     app = f"{app_label}（{snapshot.package_name}）" if app_label else (snapshot.package_name or "未知应用")
     activity = snapshot.activity_name.rsplit(".", 1)[-1] if snapshot.activity_name else ""
-    lines = [f"{snapshot.device_id} 后台屏 #{snapshot.display_id} · {app}" + (f" · {activity}" if activity else "")]
-    if snapshot.takeover_reason:
+    if snapshot.display_target == "foreground" or snapshot.display_id == 0:
+        lock_tag = " [已锁屏]" if snapshot.screen_locked else " [亮屏]"
+        screen_label = f"前台主屏 #{snapshot.display_id}{lock_tag}"
+    else:
+        screen_label = f"后台屏 #{snapshot.display_id}"
+    lines = [f"{snapshot.device_id} {screen_label} · {app}" + (f" · {activity}" if activity else "")]
+    if snapshot.takeover_reason and snapshot.display_target != "foreground":
         lines.append(f"TAKEOVER REQUIRED: {snapshot.takeover_reason}")
         lines.append("端侧已明确请求用户接管；可先观察状态，用户完成后调用 resume_from_user。")
     if snapshot.secure_window:

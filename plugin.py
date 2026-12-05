@@ -31,7 +31,7 @@ from plugins.tools.contract import TOOLS, CallSource, Result
 from plugins.turn_projection.contract import TURN_PROJECTION, TurnProjection
 
 from .bridge import PhoneBridge, PhoneNodeError
-from .contract import PHONE_BRIDGE, PhoneScreenSnapshot
+from .contract import PHONE_BRIDGE, PhoneDisplayTarget, PhoneScreenSnapshot
 from .events import PhoneEventStore, PhoneInformationProvider, StoredPhoneEvent
 from .server import start_phone_listener
 from .tools import (
@@ -114,11 +114,19 @@ class ActionOutcome:
 
 
 # 单步参数转端侧线格式：target 解析为 node_id 或 selector；只有最后一步按需附截图。
-def wire_payload(step: Mapping[str, object], *, last: bool, include_screenshot: bool) -> dict[str, object]:
+def wire_payload(
+    step: Mapping[str, object],
+    *,
+    last: bool,
+    include_screenshot: bool,
+    display: PhoneDisplayTarget = "auto",
+) -> dict[str, object]:
     payload: dict[str, object] = {k: step[k] for k in _STEP_FIELDS if step.get(k) is not None}
     target = step.get("target")
     if isinstance(target, str):
         payload.update(parse_target(target))
+    if display != "auto":
+        payload["display"] = display
     payload["auto_screenshot"] = last
     payload["include_screenshot"] = last and include_screenshot
     return payload
@@ -203,8 +211,10 @@ class PhoneControl:
         requested_device = cast(str | None, arguments.get("device_id"))
         device_id = self.bridge.resolve_device_id(requested_device)
         identity = _parse_call_identity(arguments, device_id)
+        display = cast(PhoneDisplayTarget, arguments.get("display", "auto"))
         return await self.bridge.observe(
             device_id,
+            display=display,
             include_screenshot=bool(arguments.get("include_screenshot", False)),
             auto_screenshot=True,
             timeout_ms=int(arguments.get("timeout_ms", 20_000)),
@@ -222,6 +232,7 @@ class PhoneControl:
         requested_device = cast(str | None, arguments.get("device_id"))
         device_id = self.bridge.resolve_device_id(requested_device)
         identity = _parse_call_identity(arguments, device_id)
+        active_display = cast(PhoneDisplayTarget, arguments.get("display", "auto"))
         raw_steps = arguments.get("steps")
         # 参数经调用回执冻结后列表可能变成元组，按序列判断。
         steps = (
@@ -238,18 +249,33 @@ class PhoneControl:
             guard = (lambda: self._record_started(key, control_binding, identity)) if index == 0 \
                 else (lambda: self._ensure_owner(identity))
             try:
-                payload = wire_payload(await self._resolve_app(device_id, step), last=last,
-                                       include_screenshot=include_screenshot)
+                payload = wire_payload(
+                    await self._resolve_app(device_id, step),
+                    last=last,
+                    include_screenshot=include_screenshot,
+                    display=active_display,
+                )
                 self._check_shell_support(device_id, payload)
                 summary, snapshot = await self.bridge.perform_action(
                     device_id, payload, timeout_ms=timeout_ms, before_send=guard,
                 )
             except (PhoneNodeError, ValueError, _TurnSuperseded) as error:
                 return _stopped(done, snapshot, label, error)
+            # 首步执行后锁定实际命中的目标屏，防止后续 steps 或 wait_for 在助手状态波动时跨屏串台。
+            if active_display == "auto":
+                if snapshot is not None:
+                    active_display = snapshot.display_target
+                elif len(steps) > 1 or isinstance(step.get("wait_for"), str):
+                    done.append(f"{label}：{summary}" if len(steps) > 1 else summary)
+                    return ActionOutcome(
+                        "\n".join(done),
+                        snapshot,
+                        f"{label}已执行，但端侧未返回屏幕快照，无法锁定后续步骤所属屏幕；已停止后续步骤",
+                    )
             wanted = step.get("wait_for")
             if isinstance(wanted, str):
                 waited, snapshot, found = await self._wait_for(
-                    device_id, identity, wanted, snapshot, last and include_screenshot,
+                    device_id, identity, wanted, snapshot, last and include_screenshot, display=active_display,
                 )
                 summary = f"{summary}；{waited}"
                 if not found:
@@ -286,6 +312,8 @@ class PhoneControl:
         wanted: str,
         snapshot: PhoneScreenSnapshot | None,
         include_screenshot: bool,
+        *,
+        display: PhoneDisplayTarget = "auto",
     ) -> tuple[str, PhoneScreenSnapshot | None, bool]:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _WAIT_FOR_SECONDS
@@ -296,7 +324,7 @@ class PhoneControl:
                 return f"等待 {_WAIT_FOR_SECONDS:.0f} 秒后界面仍没有出现 \"{wanted}\"", snapshot, False
             try:
                 snapshot = await self.bridge.observe(
-                    device_id, include_screenshot=include_screenshot, auto_screenshot=True,
+                    device_id, display=display, include_screenshot=include_screenshot, auto_screenshot=True,
                     timeout_ms=remaining_ms, before_send=lambda: self._ensure_owner(identity),
                 )
             except (PhoneNodeError, _TurnSuperseded) as error:
@@ -393,8 +421,8 @@ class _PhoneActionTool:
 
 api_version = 3
 name = "phone-use"
-version = "0.5.1"
-desc = "连接并后台操作在线的 Android 手机端侧设备（无线调试虚拟屏、多适配器低功耗事件订阅与查询）"
+version = "0.6.0"
+desc = "连接并操控在线的 Android 手机端侧设备（支持后台虚拟屏与亮屏前台主屏双模、多适配器低功耗事件订阅与查询）"
 author = "Akashic"
 inject = (
     INSTALLED_ASSETS,
@@ -853,8 +881,17 @@ async def _try_end(
         except Exception as error:
             ctx.report_incident("phone-end-turn", f"{key}: {error}")
             try:
-                _ = await bridge.finish_display(device_id, reason="turn_ended_fallback")
-            except PhoneNodeError:
+                async def _check_owner() -> None:
+                    state = ctx.require(OWNER_STATE).open(ctx)
+                    current = await run_file_io(lambda: state.read("phone-device:" + device_id))
+                    if current is None:
+                        return
+                    actual = tuple(current.value.get(f) for f in ("session_id", "source", "turn_input_id"))
+                    if actual != (identity.session_id, identity.source, identity.turn_input_id):
+                        raise _TurnSuperseded("设备已由新的对话使用，取消回退收尾")
+
+                _ = await bridge.finish_display(device_id, reason="turn_ended_fallback", before_send=_check_owner)
+            except (_TurnSuperseded, PhoneNodeError):
                 pass
     except Exception as error:
         ctx.report_incident("phone-end-turn", f"{key}: {error}")
